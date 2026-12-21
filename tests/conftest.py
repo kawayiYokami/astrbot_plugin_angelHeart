@@ -109,6 +109,13 @@ class Poke:
     pass
 
 
+class Face:
+    """带 id 属性的 QQ 原生表情，构造支持 Face(id=14)。"""
+
+    def __init__(self, id=0):
+        self.id = id
+
+
 class Image:
     """文件来源图片，提供与真实框架同名的 fromFileSystem 构造。"""
 
@@ -223,6 +230,7 @@ astrbot_components_module.File = File
 astrbot_components_module.Image = Image
 astrbot_components_module.Plain = Plain
 astrbot_components_module.Poke = Poke
+astrbot_components_module.Face = Face
 astrbot_components_module.Reply = Reply
 
 astrbot_core_agent_message_module.ImageURLPart = ImageURLPart

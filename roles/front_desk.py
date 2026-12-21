@@ -24,6 +24,7 @@ from astrbot.core.message.components import At, File, Image, Plain, Reply
 # 这几类组件本身就带着内容，主脑不会被核心当空消息跳过，无需补 message_str。
 # 用类名判断：不同 AstrBot 版本对 Record / Video 的导出不一致，直接 import 会崩。
 _PROMPT_EXEMPT_COMPONENTS = frozenset({"Record", "Video"})
+
 from typing import Any, List, Dict  # 导入类型提示
 
 # 导入公共工具函数和 ConversationLedger
@@ -32,6 +33,7 @@ from ..core.image_processor import ImageProcessor
 
 from ..core.fishing_direct_reply import FishingDirectReply
 from ..core.message_processor import MessageProcessor, ensure_tool_call_pairing
+from ..core.qq_face import qq_face_name
 from ..core.utils.content_utils import convert_content_to_string
 from ..core.utils.image_inline import read_image_as_data_url
 from ..core.utils.reply_metadata import (
@@ -79,6 +81,29 @@ PROMPT_REWRITTEN_KEY = "angelheart_prompt_rewritten"
 #   - 更早的图：只留 [Image Ref n] 路径行，模型需要时调 view_chat_image。
 #     图片数量因此有上限（#51），历史前缀也只在这条边界上变化，前面的缓存不受影响。
 RECENT_IMAGE_MESSAGE_LIMIT = 7
+
+
+def _qq_face_text_of(component) -> str:
+    """QQ 原生表情组件 → 中文名文本（如「[表情:微笑]」）；没有名字时退回 id。"""
+    if type(component).__name__ != "Face":
+        return ""
+    face_id = getattr(component, "id", None)
+    name = qq_face_name(face_id)
+    if name:
+        return f"[表情:{name}]"
+    if face_id is not None:
+        return f"[表情:{face_id}]"
+    return ""
+
+
+def _qq_face_text(message_chain) -> str:
+    """整条消息里的 QQ 原生表情拼成文本，如「[表情:微笑] [表情:笑哭]」；没有则空串。"""
+    parts = []
+    for component in message_chain or []:
+        text = _qq_face_text_of(component)
+        if text:
+            parts.append(text)
+    return " ".join(parts)
 
 
 def mark_prompt_rewrite_flag(event: Any, rewritten: bool, chat_id: str = "") -> None:
@@ -435,6 +460,11 @@ class FrontDesk:
                 file_name = self._get_file_component_name(component)
                 if file_name:
                     text_parts.append(f"[文件: {file_name}]")
+            else:
+                # QQ 原生表情：按 id 翻成中文名入账，AI 才知道用户发了什么表情
+                face_text = _qq_face_text_of(component)
+                if face_text:
+                    text_parts.append(f"{face_text} ")
         text_content = "".join(text_parts).strip()
         if not text_content:
             # 展示兜底仍可用 outline；关键词匹配绝不回退 outline
@@ -669,6 +699,14 @@ class FrontDesk:
 
         try:
             self._ensure_message_id(event)
+
+            # QQ 原生表情没有文字：按 id 翻成中文名写进 message_str，
+            # 主脑和秘书才知道用户发的是「[表情:微笑]」而不是一条空消息。
+            face_text = _qq_face_text(event.get_messages())
+            if face_text and face_text not in (event.message_str or ""):
+                event.message_str = (
+                    f"{(event.message_str or '').strip()} {face_text}".strip()
+                )
 
             # 优先进行超时检查
             await self._check_and_handle_timeout(chat_id, current_time)
