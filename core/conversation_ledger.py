@@ -8,15 +8,21 @@ import os
 import re
 from PIL import Image
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Tuple
 from urllib.parse import unquote, urlparse
 from . import utils
 from .quote_target import is_quotable_message
 from .utils.message_utils import history_message_blocks, retain_complete_history_blocks
 from .utils.reply_metadata import (
+    build_reinjected_message,
     collect_reply_relations,
+    format_quote_label_only,
     format_reply_metadata,
+    get_quote_snapshot,
+    normalize_quote_no,
+    normalize_reference_id,
     normalize_reply_targets,
+    quote_supplement,
 )
 
 # 条件导入：当缺少astrbot依赖时使用Mock
@@ -497,15 +503,52 @@ class ConversationLedger:
         self._quote_cursors[chat_id] = cursor
         message["quote_no"] = cursor
 
+    def get_message_by_source_id(self, chat_id: str, source_message_id: str):
+        """按平台消息 ID 从同会话账本取原消息副本；找不到返回 None。"""
+        target = normalize_reference_id(source_message_id)
+        if not target:
+            return None
+        with self._get_chat_lock(chat_id):
+            ledger = self._ledgers.get(chat_id)
+            if not ledger:
+                return None
+            for message in reversed(ledger.get("messages") or []):
+                if normalize_reference_id(message.get("source_message_id")) == target:
+                    return dict(message)
+        return None
+
     def get_message_id_by_quote_no(self, chat_id: str, quote_no: int) -> str:
-        """按编号查原始消息 ID；编号不存在或已被压缩掉时返回空串。"""
+        """按编号查原始消息 ID。
+
+        先查当前窗口里的原消息；原消息已被裁掉时，再查仍保留的引用快照
+        （``reply_quotes`` 里保存的目标原编号与平台 ID）。最后一条引用也
+        消失后查不到，返回空串，不误指别的消息。
+        """
+        number = normalize_quote_no(quote_no)
+        if not number:
+            return ""
         with self._get_chat_lock(chat_id):
             ledger = self._ledgers.get(chat_id)
             if not ledger:
                 return ""
-            for message in ledger["messages"]:
-                if message.get("quote_no") == quote_no:
-                    return str(message.get("source_message_id", "") or "")
+            messages = list(ledger.get("messages") or [])
+            for message in messages:
+                if normalize_quote_no(message.get("quote_no")) == number:
+                    target = normalize_reference_id(message.get("source_message_id"))
+                    if target:
+                        return target
+            for message in messages:
+                quotes = message.get("reply_quotes")
+                if not isinstance(quotes, dict):
+                    continue
+                for target, snapshot in quotes.items():
+                    if not isinstance(snapshot, dict):
+                        continue
+                    if normalize_quote_no(snapshot.get("quote_no")) != number:
+                        continue
+                    target_id = normalize_reference_id(target)
+                    if target_id:
+                        return target_id
         return ""
 
     def set_messages(self, chat_id: str, messages: List[Dict]):
@@ -755,6 +798,46 @@ class ConversationLedger:
             f"{body}"
         )
 
+    def _quote_token_delta(
+        self, message: dict, costs: dict[str | tuple[str, str], int]
+    ) -> int:
+        """从新到旧扫描。目标出现时用原消息替换已计费的引用副本。"""
+        if message.get("role") != "user" or message.get("kind") in self.SUMMARY_KINDS:
+            return 0
+        delta = 0
+        if message.get("quote_no"):
+            source = normalize_reference_id(message.get("source_message_id"))
+            if source:
+                delta -= costs.get(source, 0)
+                costs[source] = 0
+        for target in normalize_reply_targets(message.get("reply_to_message_ids")):
+            snapshot = get_quote_snapshot(message, target)
+            if not snapshot:
+                continue
+            supplement = quote_supplement(snapshot)
+            extra = 0
+            if supplement and snapshot.get("quote_no"):
+                extra = self._count_tokens_in_text(supplement)
+                key = (target, supplement)
+                if key not in costs:
+                    costs[key] = extra
+                    delta += extra
+            if target in costs:
+                continue
+            if snapshot.get("quote_no"):
+                cost = (
+                    self._count_message_tokens(
+                        build_reinjected_message(snapshot, target, message)
+                    )
+                    - extra
+                )
+            else:
+                # 作者已计入引用标签。
+                cost = self._count_tokens_in_text(snapshot.get("text") or "")
+            costs[target] = cost
+            delta += cost
+        return delta
+
     def _split_by_budget(
         self,
         messages: List[Dict],
@@ -769,6 +852,9 @@ class ConversationLedger:
 
         摘要消息（`kind` 属于 `SUMMARY_KINDS`）不参与预算，直接放在保留侧
         头部——它是上下文前缀，不是可压缩的对话。私聊账本里它恒在第一位。
+
+        预算计入实际会展示的引用正文：被裁掉的有编号目标要补回一条合成消息，
+        仍在窗口内的目标不重复计快照正文。
         """
         summary_messages = [
             m for m in messages if m.get("kind") in self.SUMMARY_KINDS
@@ -777,8 +863,9 @@ class ConversationLedger:
         if not history:
             return [], summary_messages
 
-        kept_blocks: List[List[Dict]] = []
+        quote_costs: dict[str | tuple[str, str], int] = {}
         used_tokens = 0
+        kept_blocks: List[List[Dict]] = []
         for block in reversed(history_message_blocks(history)):
             if any(self._is_tool_message(m) for m in block):
                 # 工具不进窗口：滑动窗口只装对话
@@ -788,13 +875,11 @@ class ConversationLedger:
             ):
                 # 入场整理：触发点之前不进当前块
                 continue
-            tokens = sum(self._count_message_tokens(m) for m in block)
-            if (
-                used_tokens + tokens <= budget
-                or len(kept_blocks) < self.MIN_RETAIN_COUNT
-            ):
+            for message in reversed(block):
+                used_tokens += self._count_message_tokens(message)
+                used_tokens += self._quote_token_delta(message, quote_costs)
+            if used_tokens <= budget or len(kept_blocks) < self.MIN_RETAIN_COUNT:
                 kept_blocks.append(block)
-                used_tokens += tokens
             else:
                 break
 
@@ -1806,7 +1891,10 @@ class ConversationLedger:
                 total += self._count_tokens_in_text(value)
 
         if msg.get("role") != "assistant":
-            total += self._count_tokens_in_text(format_reply_metadata(msg))
+            if msg.get("kind") in self.SUMMARY_KINDS:
+                total += self._count_tokens_in_text(format_reply_metadata(msg))
+            else:
+                total += self._count_tokens_in_text(format_quote_label_only(msg))
 
         return total
 
@@ -1822,41 +1910,13 @@ class ConversationLedger:
         """
         ledger = self._get_or_create_ledger(chat_id)
         with self._get_chat_lock(chat_id):
-            total_tokens = 0
-            messages = ledger["messages"]
-
-            for msg in messages:
-                # 获取消息内容
-                content = msg.get("content", "")
-
-                if isinstance(content, str):
-                    # 如果是字符串，直接计算
-                    total_tokens += self._count_tokens_in_text(content)
-                elif isinstance(content, list):
-                    # 如果是列表，遍历每个元素
-                    for item in content:
-                        if isinstance(item, dict):
-                            item_type = item.get("type", "")
-                            if item_type == "text":
-                                text = item.get("text", "")
-                                total_tokens += self._count_tokens_in_text(text)
-                            elif item_type == "image_url":
-                                # 图片内容估算为固定Token数
-                                total_tokens += 85  # OpenAI的图片Token估算
-
-                # 添加其他字段的Token估算
-                for key, value in msg.items():
-                    if key not in [
-                        "content",
-                        "timestamp",
-                        "is_processed",
-                    ] and isinstance(value, str):
-                        total_tokens += self._count_tokens_in_text(value)
-
-                if msg.get("role") != "assistant":
-                    total_tokens += self._count_tokens_in_text(
-                        format_reply_metadata(msg)
-                    )
+            messages = list(ledger["messages"])
+            quote_costs: dict[str | tuple[str, str], int] = {}
+            total_tokens = sum(
+                self._count_message_tokens(msg)
+                + self._quote_token_delta(msg, quote_costs)
+                for msg in reversed(messages)
+            )
 
             logger.info(
                 f"AngelHeart[{chat_id}]: 上下文Token测算完成，"

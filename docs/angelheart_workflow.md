@@ -88,7 +88,7 @@ flowchart TD
 1. 离场应答命中时，直接生成一次性回复策略，不进入常规是否接话判断。
 2. 常规群聊由秘书读取激活时重建的上下文，产出 `SecretaryDecision`。
 3. `should_reply=False`：停止本事件，记录不回复，并释放秘书单飞；当前版本不再启动独立的 `no_reply_cooldown`。
-4. `should_reply=True`：把本事件交给 AstrBot 助理并立即释放秘书单飞；正式上下文来自 `ConversationLedger`，工作账本只作为临时提醒。
+4. `should_reply=True`：把本事件交给 AstrBot 助理并立即释放秘书单飞；正式上下文来自 `ConversationLedger`，工作账本只供调度和秘书使用。
 5. 助理被调用后启动 `waiting_time` 对应的助理休息；发送成功后，离场应答保持离场，其他群聊回复进入或保持在场，并完成能量结算。
 
 ## 五、异常与离场

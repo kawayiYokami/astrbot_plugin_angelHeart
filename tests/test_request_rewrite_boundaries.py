@@ -3,8 +3,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-from astrbot_plugin_angel_heart.roles.front_desk import FrontDesk
+import pytest
 from astrbot_plugin_angel_heart.core.work_ledger import WorkLedger
+from astrbot_plugin_angel_heart.roles.front_desk import FrontDesk
 
 
 def _front_desk():
@@ -71,53 +72,30 @@ def test_split_recent_dialogue_uses_message_id_boundary():
     assert [m["source_message_id"] for m in current] == ["m3"]
 
 
-def test_work_ledger_context_does_not_repeat_current_work_text():
-    fd, angel = _front_desk()
-    angel.work_ledger.start_work(
-        chat_id="aiocqhttp:GroupMessage:10000",
-        work_id="current",
-        trigger_message_id="m3",
-        trigger_summary="第三条原文",
-    )
-    angel.work_ledger.start_work(
-        chat_id="aiocqhttp:GroupMessage:10000",
-        work_id="other",
-        trigger_message_id="m1",
-        trigger_summary="别的工作",
-    )
-
-    class E:
-        def get_extra(self, key, default=None):
-            if key == "angelheart_work_id":
-                return "current"
-            return default
-
-    ctx = fd._build_temporary_work_ledger_context("aiocqhttp:GroupMessage:10000", E())
-    text = ctx["content"][0]["text"]
-
-    assert ctx["role"] == "user"
-    assert ctx["_no_save"] is True
-    assert "<system_reminder>" in text
-    assert "第三条原文" not in text
-    assert "别的工作" in text
-
-
-def test_group_rewrite_keeps_assistant_history_in_contexts_and_only_current_message_in_prompt():
+@pytest.mark.parametrize("state", ["empty", "current", "running", "done", "failed"])
+def test_group_rewrite_keeps_history_without_work_reminders(state):
     import asyncio
 
     fd, angel = _front_desk()
-    angel.work_ledger.start_work(
-        chat_id="aiocqhttp:GroupMessage:10000",
-        work_id="current",
-        trigger_message_id="m3",
-        trigger_summary="第三条当前消息",
-    )
-    angel.work_ledger.start_work(
-        chat_id="aiocqhttp:GroupMessage:10000",
-        work_id="other",
-        trigger_message_id="m0",
-        trigger_summary="已有其他工作",
-    )
+    chat_id = "aiocqhttp:GroupMessage:10000"
+    if state != "empty":
+        angel.work_ledger.start_work(
+            chat_id=chat_id,
+            work_id="current",
+            trigger_message_id="m3",
+            trigger_summary="第三条当前消息",
+        )
+    if state in ("running", "done", "failed"):
+        angel.work_ledger.start_work(
+            chat_id=chat_id,
+            work_id="other",
+            trigger_message_id="m0",
+            trigger_summary="已有其他工作",
+        )
+        if state != "running":
+            angel.work_ledger.complete_work(
+                chat_id, "other", status=state, result_summary="内部结果"
+            )
 
     req = SimpleNamespace(
         contexts=[],
@@ -159,7 +137,9 @@ def test_group_rewrite_keeps_assistant_history_in_contexts_and_only_current_mess
         },
     ]
 
-    asyncio.run(_run_group_rewrite(fd, event, req, recent_dialogue, historical_context=[]))
+    asyncio.run(
+        _run_group_rewrite(fd, event, req, recent_dialogue, historical_context=[])
+    )
 
     assert "第三条当前消息" in req.prompt
     assert "第一条用户" not in req.prompt
@@ -171,22 +151,33 @@ def test_group_rewrite_keeps_assistant_history_in_contexts_and_only_current_mess
         if isinstance(content, str):
             context_texts.append(content)
         elif isinstance(content, list):
-            context_texts.append("".join(item.get("text", "") for item in content if isinstance(item, dict)))
+            context_texts.append(
+                "".join(
+                    item.get("text", "") for item in content if isinstance(item, dict)
+                )
+            )
 
     joined_context = "\n".join(context_texts)
     assert "第一条用户" in joined_context
     assert "第二条助理" in joined_context
     assert "第三条当前消息" not in joined_context
     assert any(message.get("role") == "assistant" for message in req.contexts)
-    temporary_contexts = [message for message in req.contexts if message.get("_no_save")]
-    assert len(temporary_contexts) == 2
-    assert temporary_contexts[0]["sender_id"] == "angelheart-work-ledger"
-    assert temporary_contexts[1]["sender_id"] == "angelheart-reply-length"
-    assert "已有其他工作" in temporary_contexts[0]["content"][0]["text"]
-    assert "第三条当前消息" not in temporary_contexts[0]["content"][0]["text"]
-    assert "回复尽量简短，通常一两句话、20 字左右即可说清。" in temporary_contexts[1]["content"][0]["text"]
-    assert "不要正反面讲解，直接给出你认为的最佳结论，不需要推理过程。" in temporary_contexts[1]["content"][0]["text"]
-    assert temporary_contexts[1]["angelheart_focus"] is False
+    temporary_contexts = [
+        message for message in req.contexts if message.get("_no_save")
+    ]
+    assert len(temporary_contexts) == 1
+    assert temporary_contexts[0]["sender_id"] == "angelheart-reply-length"
+    for marker in ("工作账本", "已有其他工作", "内部结果", "触发锚点"):
+        assert marker not in joined_context + req.prompt + req.system_prompt
+    assert (
+        "回复尽量简短，通常一两句话、20 字左右即可说清。"
+        in temporary_contexts[0]["content"][0]["text"]
+    )
+    assert (
+        "不要正反面讲解，直接给出你认为的最佳结论，不需要推理过程。"
+        in temporary_contexts[0]["content"][0]["text"]
+    )
+    assert temporary_contexts[0]["angelheart_focus"] is False
     assert req.system_prompt.startswith("BASE SYSTEM")
     assert FrontDesk.FORMAT_INSTRUCTION in req.system_prompt
 

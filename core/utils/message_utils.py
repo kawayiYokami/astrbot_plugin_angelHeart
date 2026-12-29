@@ -81,7 +81,7 @@ def format_message_for_llm(msg: dict, alias: str) -> str:
     Returns:
         str: 格式化后的消息字符串。
     """
-    return format_message_to_text(msg, alias)
+    return format_message_to_text(msg, alias, quote_mode="full")
 
 
 def serialize_message_chain(message_chain) -> list:

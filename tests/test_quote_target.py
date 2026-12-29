@@ -336,6 +336,46 @@ def test_apply_quote_target_inserts_reply(ledger):
     assert chain[1].text == "票我上周就买好了"
 
 
+def test_original_number_expires_only_with_last_reference(ledger):
+    original = _user("-901", "原文" * 200, 1.0)
+    ledger.add_message(GROUP_CHAT_ID, original)
+    target = ledger.get_all_messages(GROUP_CHAT_ID)[0]
+    replies = [
+        dict(
+            _user(f"reply-{n}", "后续", n),
+            reply_to_message_ids=["-901"],
+            reply_quotes={
+                "-901": {"quote_no": target["quote_no"], "text": target["content"]}
+            },
+        )
+        for n in (2, 3)
+    ]
+    ledger.add_messages(GROUP_CHAT_ID, replies)
+    rows = ledger.get_all_messages(GROUP_CHAT_ID)
+    assert ledger._estimate_tokens(GROUP_CHAT_ID) == sum(
+        ledger._count_message_tokens(row) for row in rows
+    )
+    plugin = _plugin(ledger)
+    for offset in (1, 2, 3):
+        ledger.set_messages(GROUP_CHAT_ID, rows[offset:])
+        chain = [Plain("[#1] 知道了")]
+        plugin._apply_quote_target(_Event(), GROUP_CHAT_ID, chain)
+        assert chain[-1].text == "知道了"
+        if offset == 3:
+            assert len(chain) == 1
+            assert ledger.get_message_id_by_quote_no(GROUP_CHAT_ID, 1) == ""
+            continue
+        assert isinstance(chain[0], Reply) and chain[0].id == "-901"
+        assert (
+            ledger.get_message_id_by_quote_no("aiocqhttp:GroupMessage:20000", 1) == ""
+        )
+        body_cost = ledger._count_tokens_in_text(target["content"])
+        extra = ledger._estimate_tokens(GROUP_CHAT_ID) - sum(
+            ledger._count_message_tokens(row) for row in rows[offset:]
+        )
+        assert body_cost <= extra < 2 * body_cost
+
+
 def test_apply_quote_target_unknown_number_strips_marker(ledger):
     ledger.add_messages(GROUP_CHAT_ID, [_user("m1", "票还没买吧", 1.0)])
     plugin = _plugin(ledger)

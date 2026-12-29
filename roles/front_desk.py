@@ -37,10 +37,12 @@ from ..core.qq_face import qq_face_name
 from ..core.utils.content_utils import convert_content_to_string
 from ..core.utils.image_inline import read_image_as_data_url
 from ..core.utils.reply_metadata import (
-    build_quote_excerpt,
+    build_quote_snapshot_from_message,
+    build_quote_snapshot_from_reply,
+    merge_quote_snapshots,
     normalize_reference_id,
     normalize_reply_targets,
-    prune_visible_quote_excerpts,
+    prepare_quote_context,
 )
 from ..core.utils.message_hits import (
     build_message_metadata,
@@ -150,8 +152,8 @@ class FrontDesk:
     # 格式说明：只禁止复述上下文标记，引用前缀仍按 QUOTE_INSTRUCTION 说明
     FORMAT_INSTRUCTION = (
         "<格式说明>\n"
-        "对话里的时间戳、发言人抬头和消息 ID 都是上下文标记，不是你的回复内容。\n"
-        "回答时只写你要说的话，不要复述或模仿这些标记；需要引用时按引用说明写 [#编号]。\n"
+        "[引用 #4] 表示这条发言回复了编号为 #4 的消息。\n"
+        "回答时只写你要说的话，不要复述时间、发言人抬头、消息编号或引用标记。\n"
         "</格式说明>"
     )
     QUOTE_SUPPORTED_PLATFORM = "aiocqhttp"
@@ -599,7 +601,8 @@ class FrontDesk:
                 else time.time()
             ),
         }
-        # 只保存上游显式引用的 ID，不下载被引用的图片、不递归展开引用链。
+        # 引用只保存一份完整快照：优先按平台 ID 从同会话账本取原消息，缺失字段
+        # 再从通用 Reply/chain 补足。不下载被引用图片、不递归展开引用链。
         reply_components = [
             component for component in message_chain if isinstance(component, Reply)
         ]
@@ -608,23 +611,31 @@ class FrontDesk:
         )
         if reply_targets:
             new_message["reply_to_message_ids"] = reply_targets
-            # 被引用的消息模型不一定能按 ID 找到（引用助理自己的话：助理消息不渲染
-            # 编号；或目标早于上下文、之后被整理掉），总是存一行摘要；目标在最终
-            # 上下文里可按 ID 找到时，请求重建再把它去掉（prune_visible_quote_excerpts）。
-            excerpts = {}
+            quotes = {}
+            ledger = getattr(self.context, "conversation_ledger", None)
             for component in reply_components:
                 target = normalize_reference_id(getattr(component, "id", None))
-                if not target or target not in reply_targets or target in excerpts:
+                if not target or target not in reply_targets or target in quotes:
                     continue
-                excerpt = build_quote_excerpt(
-                    getattr(component, "sender_nickname", ""),
-                    getattr(component, "message_str", ""),
-                    has_other_content=bool(getattr(component, "chain", None)),
+                ledger_message = None
+                getter = getattr(ledger, "get_message_by_source_id", None)
+                if callable(getter):
+                    try:
+                        ledger_message = getter(chat_id, target)
+                    except Exception as e:
+                        logger.debug(
+                            f"AngelHeart[{chat_id}]: 查引用目标原消息失败: {e}"
+                        )
+                snapshot = merge_quote_snapshots(
+                    build_quote_snapshot_from_message(ledger_message)
+                    if isinstance(ledger_message, dict)
+                    else {},
+                    build_quote_snapshot_from_reply(component),
                 )
-                if excerpt:
-                    excerpts[target] = excerpt
-            if excerpts:
-                new_message["reply_quote_excerpts"] = excerpts
+                if snapshot:
+                    quotes[target] = snapshot
+            if quotes:
+                new_message["reply_quotes"] = quotes
         # 6. 将消息添加到 Ledger。上下文清理由压缩策略统一控制，不再因离场状态触发。
         self.context.conversation_ledger.add_message(chat_id, new_message)
 
@@ -1132,7 +1143,6 @@ class FrontDesk:
                     work_id,
                     status="done",
                     result_summary=f"不回复：{reason}",
-                    assistant_visible=False,
                 )
             except Exception:
                 pass
@@ -1162,7 +1172,6 @@ class FrontDesk:
                     message_id,
                     status="failed",
                     result_summary="秘书处理异常",
-                    assistant_visible=False,
                 )
             except Exception:
                 pass
@@ -1228,7 +1237,7 @@ class FrontDesk:
             )
 
             # 旁路上下文：聊天记录 + 决策 挂到本事件，供日志/下游钩子读
-            # 不写会话共享缓存；主脑 req 临时注入仍只留工作账本
+            # 不写会话共享缓存
             from ..core.utils import json_serialize_context
 
             full_snapshot = historical_context + recent_dialogue
@@ -2367,42 +2376,6 @@ class FrontDesk:
             "angelheart_focus": focus,
         }
 
-    def _build_temporary_work_ledger_context(
-        self, chat_id: str, event: AstrMessageEvent | None = None
-    ) -> Dict[str, Any] | None:
-        """构建不保存的工作账本临时提醒（第二人称）。"""
-        try:
-            work_id = ""
-            if event is not None and hasattr(event, "get_extra"):
-                work_id = str(event.get_extra("angelheart_work_id", "") or "")
-            if not work_id and event is not None:
-                work_id = self._get_event_message_id(event)
-            text = self.context.work_ledger.format_for_assistant(
-                chat_id, current_work_id=work_id
-            )
-        except Exception as e:
-            logger.warning(f"AngelHeart[{chat_id}]: 构建工作账本提醒失败: {e}")
-            return None
-
-        if not text or not text.strip():
-            return None
-
-        return {
-            "role": "user",
-            "content": [
-                {
-                    "type": "text",
-                    "text": f"<system_reminder>\n{text.strip()}\n</system_reminder>",
-                }
-            ],
-            "sender_id": "angelheart-work-ledger",
-            "sender_name": "工作账本",
-            "timestamp": time.time(),
-            "_no_save": True,
-            "is_temporary_context": True,
-            "chat_id": chat_id,
-        }
-
     def _mark_processed_if_needed(
         self,
         chat_id: str,
@@ -2717,10 +2690,369 @@ class FrontDesk:
 
         return image_urls
 
+    # ---- 原生附加块：引用接管与图片附件保留 ----
+    _NATIVE_QUOTE_BLOCK = re.compile(
+        r"^<Quoted Message>\s*\n?(?P<inner>.*?)\n?</Quoted Message>$",
+        re.DOTALL,
+    )
+    _NATIVE_QUOTE_SENDER = re.compile(r"^\((?P<name>[^()\n]{1,80})\):\s?")
+    _NATIVE_QUOTE_PLACEHOLDER = "[Empty Text]"
+    _CURRENT_IMAGE_ATTACHMENT_PART = re.compile(
+        r"^\[(?P<label>Image Attachment|Image \d+): (?:original )?path "
+        r"(?P<path>.+?)(?P<suffix>; .+)?\]$"
+    )
+    _QUOTED_IMAGE_ATTACHMENT_PART = re.compile(
+        r"^\[Image (?:Attachment|\d+) in quoted message: (?:original )?path "
+        r"(?P<path>.+?)(?:; [a-z].*)?\]$"
+    )
+
+    @staticmethod
+    def _native_part_text(part: Any) -> str:
+        if isinstance(part, dict):
+            text = part.get("text", "") if part.get("type") == "text" else ""
+        else:
+            text = getattr(part, "text", "")
+        return text if isinstance(text, str) else ""
+
+    @staticmethod
+    def _set_native_part_text(part: Any, text: str) -> bool:
+        if isinstance(part, dict):
+            if part.get("type") != "text":
+                return False
+            part["text"] = text
+            return True
+        try:
+            part.text = text
+            return True
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    def _collect_quoted_image_attachment_urls(
+        self, req: Any, current_image_urls: list[str] | None = None
+    ) -> list[str]:
+        """取要保留的引用图路径，只认本来就在 req.image_urls 里的图。
+
+        附件文字只是陈述，不能凭文字里写的路径把任意文件塞进请求。
+        有 ``in quoted message`` 标签时按标签取（仍限于原列表内）；没有标签时，
+        框架约定当前图在前、引用图在后，原列表里当前图数量之后的尾部就是引用图。
+        """
+        original = [
+            url
+            for url in (getattr(req, "image_urls", None) or [])
+            if isinstance(url, str) and url
+        ]
+        existing = set(original)
+        if not existing:
+            return []
+        urls: list[str] = []
+        parts = getattr(req, "extra_user_content_parts", None)
+        if isinstance(parts, list):
+            for part in parts:
+                text = self._native_part_text(part).strip()
+                match = self._QUOTED_IMAGE_ATTACHMENT_PART.match(text)
+                if not match:
+                    continue
+                url = (match.group("path") or "").strip()
+                if url and url in existing and url not in urls:
+                    urls.append(url)
+        if urls:
+            return urls
+        if current_image_urls is None:
+            # 调用方没给当前图数量时不动原列表
+            return []
+        current_count = len(
+            [url for url in current_image_urls if isinstance(url, str) and url]
+        )
+        for url in original[current_count:]:
+            if url not in urls:
+                urls.append(url)
+        return urls
+
+    def _drop_quoted_images_already_in_history(
+        self, quoted_image_urls: list[str], contexts: list[dict]
+    ) -> list[str]:
+        # Only confirmed sources of actual visual inputs count, never captions or hashes.
+        if not quoted_image_urls:
+            return []
+        sources = set()
+        for message in contexts or []:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "image_url":
+                    source = item.get("source_url")
+                    if source and self._image_item_request_url(item):
+                        sources.add(self._normalize_local_file_path(source))
+        return [
+            url
+            for url in quoted_image_urls
+            if self._normalize_local_file_path(url) not in sources
+        ]
+
+    def _collect_rendered_text(self, contexts: list[dict], final_prompt: str) -> str:
+        """把本次重建后模型实际会看到的文本拼起来，用于判断原生块是否重复。"""
+        chunks: list[str] = []
+        if isinstance(final_prompt, str) and final_prompt:
+            chunks.append(final_prompt)
+        for message in contexts or []:
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                if content:
+                    chunks.append(content)
+                continue
+            if isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        text = item.get("text")
+                        if isinstance(text, str) and text:
+                            chunks.append(text)
+        return "\n".join(chunks)
+
+    @staticmethod
+    def _normalize_for_quote_match(text: Any) -> str:
+        if not isinstance(text, str):
+            return ""
+        return " ".join(text.split())
+
+    def _parse_native_quote_block(self, text: str) -> dict[str, str] | None:
+        """解析 AstrBot 原生 ``<Quoted Message>`` 文本块；不是该块返回 None。"""
+        if not isinstance(text, str):
+            return None
+        match = self._NATIVE_QUOTE_BLOCK.match(text.strip())
+        if not match:
+            return None
+        inner = match.group("inner").strip("\n")
+        if not inner.strip():
+            return None
+        sender_name = ""
+        content = inner
+        first_line, sep, rest = inner.partition("\n")
+        sender_match = self._NATIVE_QUOTE_SENDER.match(first_line)
+        if sender_match:
+            sender_name = sender_match.group("name").strip()
+            remainder = first_line[sender_match.end() :]
+            content = remainder + (f"\n{rest}" if sep else "")
+        return {"sender_name": sender_name, "content": content}
+
+    def _resolve_native_quote_entries(
+        self, quote_messages: list[dict]
+    ) -> list[dict[str, Any]]:
+        """从当前轮消息收集已由插件重建引用展示的目标。
+
+        只认带 ``_quote_display``（``prepare_quote_context`` 写入）的消息：
+        没有展示标注说明本轮没接管引用，原生块应原样保留。归属与字段全部取自
+        ``reply_to_message_ids`` / ``reply_quotes`` 结构，不靠解析提示词猜。
+        """
+        from ..core.utils.reply_metadata import get_quote_snapshot
+
+        entries: list[dict[str, Any]] = []
+        if not isinstance(quote_messages, (list, tuple)):
+            return entries
+        for message in quote_messages:
+            if not isinstance(message, dict):
+                continue
+            targets = normalize_reply_targets(message.get("reply_to_message_ids"))
+            if not targets:
+                continue
+            display_items = message.get("_quote_display")
+            if not isinstance(display_items, list) or not display_items:
+                continue
+            for index, target in enumerate(targets):
+                snapshot = get_quote_snapshot(message, target)
+                if not isinstance(snapshot, dict):
+                    snapshot = {}
+                display_item = (
+                    display_items[index]
+                    if index < len(display_items)
+                    and isinstance(display_items[index], dict)
+                    else {}
+                )
+                sender_names = {
+                    name
+                    for name in (
+                        str(snapshot.get("sender_name") or "").strip(),
+                        str(snapshot.get("sender_id") or "").strip(),
+                    )
+                    if name
+                }
+                entries.append(
+                    {
+                        "message": message,
+                        "target": target,
+                        "snapshot": snapshot,
+                        "display_kind": str(display_item.get("kind") or ""),
+                        "sender_names": sender_names,
+                    }
+                )
+        return entries
+
+    @staticmethod
+    def _native_quote_sender_conflicts(
+        parsed: dict[str, str], entry: dict[str, Any]
+    ) -> bool:
+        """原生块署名与引用快照作者明显冲突时返回 True。"""
+        sender_name = (parsed.get("sender_name") or "").strip()
+        if not sender_name:
+            return False
+        names = entry.get("sender_names") or set()
+        return bool(names) and sender_name not in names
+
+    def _attribute_native_quote_entry(
+        self, parsed: dict[str, str], entries: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """给原生引用块找唯一归属；多目标或署名冲突无法确认时返回 None，不猜。"""
+        if not entries:
+            return None
+        if len(entries) == 1:
+            entry = entries[0]
+            if self._native_quote_sender_conflicts(parsed, entry):
+                return None
+            return entry
+        sender_name = (parsed.get("sender_name") or "").strip()
+        if sender_name:
+            matches = [
+                entry for entry in entries if sender_name in entry["sender_names"]
+            ]
+            if len(matches) == 1:
+                return matches[0]
+        content = self._normalize_for_quote_match(parsed.get("content") or "")
+        if content:
+            matches = []
+            for entry in entries:
+                if self._native_quote_sender_conflicts(parsed, entry):
+                    continue
+                snapshot_text = self._normalize_for_quote_match(
+                    str(entry["snapshot"].get("text") or "")
+                )
+                if snapshot_text and (
+                    content == snapshot_text
+                    or content.startswith(snapshot_text)
+                    or snapshot_text in content
+                ):
+                    matches.append(entry)
+            if len(matches) == 1:
+                return matches[0]
+        return None
+
+    def _merge_native_quote_content(
+        self,
+        entry: dict[str, Any],
+        parsed: dict[str, str],
+        normalized_rendered: str,
+    ) -> str:
+        """把原生块的独有正文/转写/图片描述并入引用快照，返回仍需保留的独有文本。
+
+        重建结果里已经出现的原文、以及引用快照已覆盖的行不再保留；其余独有
+        内容先并入该目标的 ``reply_quotes`` 快照（供后续轮次展示），并作为精简
+        附加文本留在本轮请求里，保证独有内容这轮也不会丢。
+        """
+        from ..core.utils.reply_metadata import merge_quote_text
+
+        body = str(parsed.get("content") or "").strip("\n")
+        body_norm = self._normalize_for_quote_match(body)
+        if not body_norm:
+            return ""
+        if body_norm in normalized_rendered:
+            return ""
+        snapshot_text = str(entry["snapshot"].get("text") or "")
+        snapshot_norm = self._normalize_for_quote_match(snapshot_text)
+        snapshot_rendered = bool(snapshot_norm) and snapshot_norm in normalized_rendered
+        snapshot_lines = {
+            self._normalize_for_quote_match(line)
+            for line in snapshot_text.splitlines()
+            if line.strip()
+        }
+        # AstrBot can join a leading At directly to the following Plain segment.
+        snapshot_lines.update(
+            line.replace(" ", "", 1)
+            for line in tuple(snapshot_lines)
+            if line.startswith("@") and " " in line
+        )
+        placeholder = self._normalize_for_quote_match(self._NATIVE_QUOTE_PLACEHOLDER)
+        unique_lines: list[str] = []
+        for line in body.splitlines():
+            line_norm = self._normalize_for_quote_match(line)
+            if not line_norm or line_norm == placeholder:
+                continue
+            if snapshot_rendered and line_norm in snapshot_lines:
+                continue
+            unique_lines.append(line.rstrip())
+        unique_text = "\n".join(unique_lines)
+        unique_norm = self._normalize_for_quote_match(unique_text)
+        if not unique_norm or unique_norm in normalized_rendered:
+            return ""
+        merge_quote_text(entry["message"], entry["target"], unique_text)
+        return unique_text
+
+    def _supersede_native_quote_parts(
+        self,
+        req: Any,
+        quote_messages: list[dict],
+        contexts: list[dict],
+        final_prompt: str,
+    ) -> dict[str, int]:
+        """移除已被插件引用重建接替的 AstrBot 原生 ``<Quoted Message>`` 文本块。
+
+        只处理 ``req.extra_user_content_parts`` 里的原生引用文本块：不扫描
+        ``req.prompt``、不改共享事件、不动图片/音视频/文件等媒体附件与系统提醒。
+        未接管（没有当前轮引用展示结构）或多目标无法唯一归属时整块原样保留。
+
+        Returns:
+            统计：removed=整块移除数，retained=保留独有内容的块数，kept=原样保留数。
+        """
+        summary = {"removed": 0, "retained": 0, "kept": 0}
+        parts = getattr(req, "extra_user_content_parts", None)
+        if not isinstance(parts, list) or not parts:
+            return summary
+        parsed_parts = [
+            self._parse_native_quote_block(self._native_part_text(part))
+            for part in parts
+        ]
+        if not any(parsed is not None for parsed in parsed_parts):
+            return summary
+        entries = self._resolve_native_quote_entries(quote_messages)
+        if not entries:
+            summary["kept"] = sum(1 for parsed in parsed_parts if parsed is not None)
+            return summary
+        normalized_rendered = self._normalize_for_quote_match(
+            self._collect_rendered_text(contexts, final_prompt)
+        )
+        new_parts = []
+        for part, parsed in zip(parts, parsed_parts):
+            if parsed is None:
+                new_parts.append(part)
+                continue
+            entry = self._attribute_native_quote_entry(parsed, entries)
+            if entry is None:
+                summary["kept"] += 1
+                new_parts.append(part)
+                continue
+            unique_text = self._merge_native_quote_content(
+                entry, parsed, normalized_rendered
+            )
+            if not unique_text:
+                summary["removed"] += 1
+                continue
+            if self._set_native_part_text(part, unique_text):
+                summary["retained"] += 1
+                new_parts.append(part)
+            else:
+                summary["kept"] += 1
+                new_parts.append(part)
+        req.extra_user_content_parts = new_parts
+        return summary
+
     def _replace_current_image_attachment_paths(
-        self, req: Any, current_image_urls: List[str]
+        self, req: Any, current_image_urls: list[str]
     ):
-        """把 AstrBot 当前消息图片附件文本中的临时 path 替换为账本缓存 path。"""
+        """把 AstrBot 当前消息图片附件文本中的临时 path 替换为账本缓存 path。
+
+        只处理当前消息图片的 ``[Image Attachment: …]`` / ``[Image N: …]``；
+        带 ``in quoted message`` 的引用图附件保持原样，避免把引用图路径改错。
+        """
         if not current_image_urls:
             return
         parts = getattr(req, "extra_user_content_parts", None)
@@ -2728,29 +3060,18 @@ class FrontDesk:
             return
 
         ref_index = 0
-        pattern = re.compile(r"^\[Image Attachment: path .+\]$")
         for part in parts:
             if ref_index >= len(current_image_urls):
                 break
-
-            text = ""
-            if isinstance(part, dict):
-                text = part.get("text", "") if part.get("type") == "text" else ""
-            else:
-                text = getattr(part, "text", "")
-
-            if not isinstance(text, str) or not pattern.match(text):
+            text = self._native_part_text(part).strip()
+            match = self._CURRENT_IMAGE_ATTACHMENT_PART.match(text)
+            if not match:
                 continue
-
-            replacement = f"[Image Attachment: path {current_image_urls[ref_index]}]"
-            if isinstance(part, dict):
-                part["text"] = replacement
-            else:
-                try:
-                    part.text = replacement
-                except Exception as e:
-                    logger.warning(f"AngelHeart: 替换当前图片附件路径失败: {e}")
-                    continue
+            label = match.group("label")
+            suffix = match.group("suffix") or ""
+            replacement = f"[{label}: path {current_image_urls[ref_index]}{suffix}]"
+            if not self._set_native_part_text(part, replacement):
+                continue
             ref_index += 1
 
     async def _persona_begin_dialogs_for_request(
@@ -2823,6 +3144,7 @@ class FrontDesk:
         current_image_urls: List[str] | None = None,
         quote_instruction: str | None = None,
         chat_id: str | None = None,
+        quote_messages: list[dict] | None = None,
     ):
         """更新请求对象"""
         # 完全覆盖原有的 contexts；Gemini 协议已在收口处删除坏块，不再转文本。
@@ -2834,12 +3156,32 @@ class FrontDesk:
         # 只在当前提示词有效时覆盖 req.prompt；否则保留原始当前轮输入。
         if self._is_valid_final_prompt(final_prompt):
             req.prompt = final_prompt
-            if preserve_current_image_urls:
-                if current_image_urls:
-                    req.image_urls = current_image_urls
-            else:
+            if not preserve_current_image_urls:
                 req.image_urls = []
+            elif current_image_urls or quote_messages:
+                quoted = self._collect_quoted_image_attachment_urls(
+                    req, current_image_urls or []
+                )
+                kept = self._drop_quoted_images_already_in_history(quoted, contexts)
+                if current_image_urls:
+                    req.image_urls = list(dict.fromkeys([*current_image_urls, *kept]))
+                elif quoted:
+                    req.image_urls = [
+                        url
+                        for url in req.image_urls
+                        if url not in quoted or url in kept
+                    ]
             self._replace_current_image_attachment_paths(req, current_image_urls or [])
+            if quote_messages:
+                summary = self._supersede_native_quote_parts(
+                    req, quote_messages, contexts, final_prompt
+                )
+                if any(summary.values()):
+                    logger.debug(
+                        "AngelHeart: 原生引用附加块处理 "
+                        f"removed={summary['removed']} "
+                        f"retained={summary['retained']} kept={summary['kept']}"
+                    )
 
         # 注入系统提示词：场景说明与引用协议都放这里，不写进用户消息（不落历史）
         original_system_prompt = getattr(req, "system_prompt", "") or ""
@@ -2889,7 +3231,6 @@ class FrontDesk:
         # 历史重写：
         # - 群聊：必须用秘书判断点固化的切片（秘书点=主脑点）
         # - 私聊：无秘书，从 ledger 读；可冷启动补种
-        # 助理临时注入只留工作账本。
         if self._is_private_chat(chat_id):
             await self._ensure_minimum_context(chat_id, event)
 
@@ -2899,10 +3240,25 @@ class FrontDesk:
             mark_prompt_rewrite_flag(event, False, chat_id)
             return
         recent_dialogue, historical_context, _ = conv
-        # 引用摘要只给按 ID 找不到目标的消息看，目标就在这次上下文里的去掉
-        pruned = prune_visible_quote_excerpts(historical_context + recent_dialogue)
-        historical_context = pruned[: len(historical_context)]
-        recent_dialogue = pruned[len(historical_context) :]
+        # 引用统一在主脑重建时准备：标注引用展示，补回被裁剪/压缩掉的有编号原消息。
+        # 补入会改变列表长度，不能再按原 historical_context 长度切片；摘要前缀
+        # 保持在头部，其余都属于 recent_dialogue。
+        prepared = prepare_quote_context(
+            list(historical_context or []) + list(recent_dialogue or [])
+        )
+        historical_context = []
+        recent_dialogue = []
+        still_history = True
+        for message in prepared:
+            if (
+                still_history
+                and isinstance(message, dict)
+                and message.get("kind") == "context_summary"
+            ):
+                historical_context.append(message)
+            else:
+                still_history = False
+                recent_dialogue.append(message)
         if not recent_dialogue and not historical_context:
             logger.debug(f"AngelHeart[{chat_id}]: 暂无可用上下文，跳过重构。")
             mark_prompt_rewrite_flag(event, False, chat_id)
@@ -2958,12 +3314,7 @@ class FrontDesk:
             recent_dialogue, current_message_id
         )
 
-        # 4. 注入工作账本临时提醒（不保存），不再注入秘书决策建议
-        work_context = self._build_temporary_work_ledger_context(chat_id, event)
-        if work_context:
-            new_contexts.append(work_context)
-
-        # 4.1 群聊注入回复字数提醒（常规/焦点）
+        # 4. 群聊注入回复字数提醒（常规/焦点）
         length_context = self._build_temporary_reply_length_context(
             chat_id,
             context_recent_dialogue,
@@ -3000,6 +3351,7 @@ class FrontDesk:
             preserve_current_image_urls=preserve_current_image_urls,
             current_image_urls=current_image_urls,
             quote_instruction=quote_instruction,
+            quote_messages=prompt_recent_dialogue,
             chat_id=chat_id,
         )
 

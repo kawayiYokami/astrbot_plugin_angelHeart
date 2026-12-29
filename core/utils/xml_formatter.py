@@ -5,7 +5,7 @@ AngelHeart 插件 - 消息格式化工具
 
 from .time_utils import format_relative_time, format_absolute_time
 from .content_utils import convert_content_to_string
-from .reply_metadata import format_reply_metadata
+from .reply_metadata import format_quote_prefix, format_reply_metadata
 
 
 def build_image_attachment_text(msg: dict) -> str:
@@ -91,6 +91,7 @@ def format_message_to_text(
     alias: str = "AngelHeart",
     wrapper_tag: str = None,
     use_relative_time: bool = False,
+    quote_mode: str = "visible",
 ) -> str:
     """
     将消息转换为文本格式，并可选地使用 XML 标签包裹。
@@ -100,6 +101,8 @@ def format_message_to_text(
         alias (str): AI 的昵称。
         wrapper_tag (str): 可选的 XML 包裹标签（如 "已回应消息"）。
         use_relative_time (bool): 是否使用相对时间，False 则使用当地绝对时间。
+        quote_mode (str): ``visible`` 为主脑展示（``[引用 #4]`` / 无编号引用块，
+            不暴露平台消息 ID）；``full`` 为秘书/历史使用的完整元数据。
 
     Returns:
         str: 格式化后的字符串。
@@ -116,14 +119,19 @@ def format_message_to_text(
         )
 
     formatted_body = ""
-    # 只有别人的消息需要编号：助理自己说过的话不需要被引用，注进去只会让它
-    # 把 [本消息 ID: …] 当成回复格式去模仿。
+    quote_prefix = ""
+    # 摘要仍保留历史引用关系，避免主脑看不到压缩前留下的关联；
+    # 普通消息在主脑可见模式下用编号/引用块，不输出平台消息 ID。
+    use_full_metadata = quote_mode == "full" or msg.get("kind") == "context_summary"
     if role == "user" and msg.get("sender_name") != "tool_result":
-        reference_text = format_reply_metadata(msg)
-        if reference_text:
-            text_content = (
-                f"{reference_text}\n{text_content}" if text_content else reference_text
-            )
+        if use_full_metadata:
+            reference_text = format_reply_metadata(msg)
+            if reference_text:
+                text_content = (
+                    f"{reference_text}\n{text_content}" if text_content else reference_text
+                )
+        else:
+            quote_prefix = format_quote_prefix(msg)
 
     # 1. User 消息处理
     if role == "user":
@@ -154,6 +162,12 @@ def format_message_to_text(
                 time_tag,
                 quote_no=msg.get("quote_no"),
             )
+            if quote_prefix:
+                text_content = (
+                    f"{quote_prefix} {text_content}".rstrip()
+                    if text_content
+                    else quote_prefix
+                )
             formatted_body = f"{header}: {text_content}"
         else:
             # 历史记录回退：拿不到发言人，身份统一写成「群友」

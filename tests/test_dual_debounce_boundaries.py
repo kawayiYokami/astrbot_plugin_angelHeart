@@ -1690,7 +1690,6 @@ class TestSecretaryDispatchCompletion:
         assert event.is_stopped()
         assert not work_ledger.get_active_works(event.unified_msg_origin)
         assert "继续观察" in work_ledger.format_for_secretary(event.unified_msg_origin)
-        assert "继续观察" not in work_ledger.format_for_assistant(event.unified_msg_origin)
 
     @pytest.mark.asyncio
     async def test_reply_handoff_releases_dispatch_before_assistant_runs(self):
@@ -1774,11 +1773,10 @@ class TestSecretaryDispatchCompletion:
         )
         assert not work_ledger.get_active_works(event.unified_msg_origin)
         assert "秘书处理异常" in work_ledger.format_for_secretary(event.unified_msg_origin)
-        assert "秘书处理异常" not in work_ledger.format_for_assistant(event.unified_msg_origin)
         work_ledger.complete_work(
             event.unified_msg_origin, "secretary-error", result_summary="已回复"
         )
-        assert "已回复" in work_ledger.format_for_assistant(event.unified_msg_origin)
+        assert "已回复" in work_ledger.format_for_secretary(event.unified_msg_origin)
 
 
 class TestFrontDeskPrivateAndGroupRouting:

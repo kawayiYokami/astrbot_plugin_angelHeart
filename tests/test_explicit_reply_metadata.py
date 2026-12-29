@@ -7,12 +7,12 @@ import pytest
 from astrbot_plugin_angel_heart.core.conversation_ledger import ConversationLedger
 from astrbot_plugin_angel_heart.core.message_processor import MessageProcessor
 from astrbot_plugin_angel_heart.core.utils.reply_metadata import (
-    MAX_SUMMARY_REPLY_RELATIONS,
-    build_quote_excerpt,
-    prune_visible_quote_excerpts,
     collect_reply_relations,
+    format_snapshot_excerpt,
+    get_quote_snapshot,
     normalize_reference_id,
     normalize_reply_targets,
+    prepare_quote_context,
 )
 from astrbot_plugin_angel_heart.roles.front_desk import FrontDesk
 
@@ -115,8 +115,10 @@ async def test_cache_records_only_explicit_ids_and_never_downloads_quoted_media(
     front._build_cached_image_item.assert_not_awaited()
     front._build_cached_file_text_item.assert_not_awaited()
     assert "chain" not in saved
-    # 被引用的原文只留一行摘要（发送者没有昵称时写「未知」），不存原始消息段
-    assert saved["reply_quote_excerpts"] == {"100": "未知: 机器人看看"}
+    # 只有一份 reply_quotes 完整快照；不再写旧的摘录字段，也不存原始消息段
+    assert "reply_quote_excerpts" not in saved
+    assert saved["reply_quotes"]["100"]["text"] == "机器人看看"
+    assert saved["reply_quotes"]["100"]["sender_id"] == "another-user"
 
 
 @pytest.mark.parametrize(
@@ -145,11 +147,12 @@ def test_reply_targets_are_deduplicated_and_bounded():
     assert normalize_reply_targets("100") == []
 
 
-def test_main_model_sees_current_id_and_target_with_distinct_labels():
+def test_main_model_sees_quote_label_without_platform_ids():
     original = message()
     text = processed_text(original)
-    assert "[本消息 ID: 200]" in text
-    assert "[本消息引用的目标消息 ID: 100]" in text
+    assert "[引用]" in text
+    assert "本消息 ID" not in text
+    assert "引用的目标消息 ID" not in text
     assert original["source_message_id"] == "200"
     assert original["reply_to_message_ids"] == ["100"]
     assert "reply_to_message_ids" not in MessageProcessor("机器人").process_message(
@@ -160,6 +163,7 @@ def test_main_model_sees_current_id_and_target_with_distinct_labels():
 def test_unquoted_legacy_message_has_no_fabricated_target():
     text = processed_text(message(target=None))
     assert "引用的目标" not in text
+    assert "[引用" not in text
     assert "把这张做成 GIF" in text
 
 
@@ -190,7 +194,8 @@ def test_rebuilt_image_message_retains_single_original_media_part():
     )
     result = MessageProcessor("机器人").process_message(source)
     assert sum(part["type"] == "image_url" for part in result["content"]) == 1
-    assert "引用的目标消息 ID: 100" in result["content"][0]["text"]
+    assert "[引用]" in result["content"][0]["text"]
+    assert "引用的目标消息 ID" not in result["content"][0]["text"]
 
 
 def test_group_compaction_preserves_explicit_mapping_and_sender(ledger):
@@ -203,14 +208,13 @@ def test_group_compaction_preserves_explicit_mapping_and_sender(ledger):
     assert [m["source_message_id"] for m in retained] == ["201"]
     assert retained[0]["reply_to_message_ids"] == ["200"]
     assert retained[0]["sender_id"] == "20001"
-    assert "本消息引用的目标消息 ID: 200" in processed_text(retained[0])
+    assert "[引用]" in processed_text(retained[0])
+    assert "引用的目标消息 ID" not in processed_text(retained[0])
 
 
 def test_private_summary_keeps_link_even_if_llm_omits_it(ledger):
     """摘要消息自己带引用关系，不依赖模型写出来。"""
-    summary = ledger._make_summary_message(
-        "用户正在制作动图", 2.0, None, [message()]
-    )
+    summary = ledger._make_summary_message("用户正在制作动图", 2.0, None, [message()])
     assert "消息 ID=200; 引用目标消息 ID=100" in processed_text(summary)
     assert "20001" in processed_text(summary)
 
@@ -313,10 +317,12 @@ def test_assistant_history_keeps_raw_body_without_any_message_id():
     assert result["content"] == parts
     assert source["content"] == "synthetic answer"
 
-    # 别人的消息照常带编号：引用别人的话才是编号存在的理由。
-    peer = {**source, "role": "user", "sender_name": "群友"}
-    assert "[本消息 ID: 100]" in format_message_to_text(peer)
-    assert "[本消息 ID: 100]" in str(
+    # 别人的消息在可见模式下也不暴露平台消息 ID，只用编号抬头。
+    peer = {**source, "role": "user", "sender_name": "群友", "quote_no": 3}
+    rendered_peer = format_message_to_text(peer)
+    assert "#3" in rendered_peer
+    assert "[本消息 ID" not in rendered_peer
+    assert "[本消息 ID" not in str(
         MessageProcessor("机器人").process_message(peer)["content"]
     )
 
@@ -377,47 +383,79 @@ def quoted_assistant_reply(target):
 
 
 @pytest.mark.asyncio
-async def test_quote_of_message_outside_ledger_keeps_excerpt_for_the_model():
-    """引用助理自己的话（助理消息没有 QQ ID，账本里永远找不到）：存摘要并渲染给模型。"""
+async def test_quote_of_message_outside_ledger_keeps_full_snapshot_for_the_model():
+    """引用助理自己的话（助理消息没有 QQ ID，账本里找不到）：保存快照并内联展示。"""
     front = _front_for_cache()
-    event = Event([quoted_assistant_reply("-2005396789"), Plain("你可以查一下，核实一下")])
+    event = Event(
+        [quoted_assistant_reply("-2005396789"), Plain("你可以查一下，核实一下")]
+    )
 
     await front.cache_message(CHAT, event)
     saved = front.context.conversation_ledger.add_message.call_args.args[1]
 
-    assert saved["reply_quote_excerpts"] == {
-        "-2005396789": "机器人: 截图里那串我没法一个个核实"
-    }
+    assert "reply_quote_excerpts" not in saved
+    snapshot = saved["reply_quotes"]["-2005396789"]
+    assert snapshot["sender_name"] == "机器人"
+    assert snapshot["text"] == "截图里那串我没法一个个核实"
     text = processed_text(saved)
-    assert "[本消息引用的目标消息 ID: -2005396789]" in text
-    assert "[被引用的消息 -2005396789 原文: 机器人: 截图里那串我没法一个个核实]" in text
+    assert "[引用 机器人] 截图里那串我没法一个个核实" in text
+    assert "引用的目标消息 ID" not in text
 
 
-def test_excerpt_is_dropped_only_when_target_is_visible_with_an_id():
-    """目标是上下文里的群友消息：模型凭 ID 找得到，去掉摘要；助理消息不渲染编号、
-    目标已被整理掉，都要留着摘要。"""
-    visible_user = message(source="100", target=None)
-    assistant = {"role": "assistant", "source_message_id": "101", "content": "我说过的话"}
-    quoting = [
-        dict(message(source=str(200 + i), target=target), reply_quote_excerpts={target: f"某人: 原文{target}"})
-        for i, target in enumerate(["100", "101", "999"])
-    ]
+def test_prepare_quote_context_marks_visible_and_reinjects_missing_target():
+    target = {
+        "role": "user",
+        "source_message_id": "100",
+        "sender_id": "30001",
+        "sender_name": "洋荷",
+        "sender_role": "群友",
+        "timestamp": 10.0,
+        "chat_id": CHAT,
+        "content": "周四下午三点在东楼开会。",
+        "quote_no": 4,
+    }
+    quoting = message(source="200", target="100", timestamp=20)
+    quoting["reply_quotes"] = {
+        "100": {
+            "quote_no": 4,
+            "sender_id": "30001",
+            "sender_name": "洋荷",
+            "sender_role": "群友",
+            "timestamp": 10.0,
+            "text": "周四下午三点在东楼开会。",
+        }
+    }
 
-    pruned = prune_visible_quote_excerpts([visible_user, assistant, *quoting])
+    visible = prepare_quote_context([target, quoting])
+    assert len(visible) == 2
+    assert visible[0] is target
+    assert visible[1]["_quote_display"] == [{"kind": "number", "quote_no": 4}]
 
-    assert "reply_quote_excerpts" not in pruned[2]
-    assert pruned[3]["reply_quote_excerpts"] == {"101": "某人: 原文101"}
-    assert pruned[4]["reply_quote_excerpts"] == {"999": "某人: 原文999"}
-    # 账本里的原消息不动
-    assert quoting[0]["reply_quote_excerpts"] == {"100": "某人: 原文100"}
-    assert pruned[3] is quoting[1]
+    prepared = prepare_quote_context([quoting])
+    assert len(prepared) == 2
+    assert prepared[0]["_quote_reinjected"] is True
+    assert prepared[0]["quote_no"] == 4
+    assert prepared[0]["source_message_id"] == "100"
+    assert prepared[0]["sender_name"] == "洋荷"
+    assert prepared[0]["timestamp"] == 10.0
+    assert prepared[0]["content"] == "周四下午三点在东楼开会。"
+    assert prepared[1]["source_message_id"] == "200"
+    assert prepared[1]["_quote_display"] == [{"kind": "number", "quote_no": 4}]
+    # 补回只影响当次展示，原消息对象没被改写
+    assert "quote_no" not in quoting or quoting["quote_no"] != 4
+    assert "reply_quote_excerpts" not in quoting
 
 
-def test_quote_excerpt_is_one_bounded_line_without_metadata_brackets():
-    excerpt = build_quote_excerpt("小\n明", "[本消息 ID: 1]\n" + "长" * 100)
-    assert "\n" not in excerpt
-    assert "[" not in excerpt and "]" not in excerpt
-    assert excerpt.endswith("……")
-    assert len(excerpt) < 90
-    assert build_quote_excerpt("小明", "", has_other_content=True) == "小明: （图片等非文字内容）"
-    assert build_quote_excerpt("小明", "") == ""
+def test_snapshot_excerpt_keeps_full_multiline_text_and_reads_legacy_field():
+    long_text = "[本消息 ID: 1]\n" + "长" * 100 + "\n末行校验"
+    excerpt = format_snapshot_excerpt({"sender_name": "小明", "text": long_text})
+    assert "[本消息 ID: 1]" in excerpt
+    assert "长" * 100 in excerpt
+    assert "\n末行校验" in excerpt
+    assert "……" not in excerpt
+    assert format_snapshot_excerpt({"sender_name": "小明", "text": ""}) == ""
+    # 旧字段只在读取时兼容
+    legacy = message(target="100")
+    legacy["reply_quote_excerpts"] = {"100": "某人: 旧摘要"}
+    assert legacy["reply_quote_excerpts"] == {"100": "某人: 旧摘要"}
+    assert get_quote_snapshot(legacy, "100") == {"text": "某人: 旧摘要"}
